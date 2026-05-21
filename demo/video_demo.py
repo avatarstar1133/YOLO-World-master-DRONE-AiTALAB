@@ -14,20 +14,15 @@ from transformers import BlipProcessor, BlipForConditionalGeneration
 from PIL import Image
 from sklearn.metrics.pairwise import cosine_similarity
 
-# --- CẤU HÌNH HỆ THỐNG ---
+# --- CẤU HÌNH HỆ THỐNG TRI THỨC ---
 KNOWLEDGE_DIR = 'knowledge_base'
 CROPS_DIR = os.path.join(KNOWLEDGE_DIR, 'crops')
 REGISTRY_PATH = os.path.join(KNOWLEDGE_DIR, 'registry.json')
 
 COCO_CLASSES = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"]
 
-# --- QUẢN LÝ TRI THỨC (PHẢI BỀN BỈ) ---
 def init_storage():
-    """Khởi tạo folder và xử lý lỗi file trống (Fix JSONDecodeError)"""
-    if not os.path.exists(CROPS_DIR): 
-        os.makedirs(CROPS_DIR)
-    
-    # Nếu file không tồn tại HOẶC bị trống, khởi tạo ngay cặp ngoặc chuẩn
+    if not os.path.exists(CROPS_DIR): os.makedirs(CROPS_DIR)
     if not os.path.exists(REGISTRY_PATH) or os.path.getsize(REGISTRY_PATH) == 0:
         with open(REGISTRY_PATH, 'w', encoding='utf-8') as f:
             json.dump({"learned_objects": []}, f, indent=4)
@@ -35,178 +30,283 @@ def init_storage():
 def load_registry():
     init_storage()
     try:
-        with open(REGISTRY_PATH, 'r', encoding='utf-8') as f:
-            return json.load(f)
+        with open(REGISTRY_PATH, 'r', encoding='utf-8') as f: return json.load(f)
     except (json.JSONDecodeError, FileNotFoundError):
         return {"learned_objects": []}
 
 def get_image_feature(image_np):
-    """Tạo 'vân tay số' của ảnh để gôm cụm (Clustering)"""
-    resized = cv2.resize(image_np, (64, 64))
-    return resized.flatten().reshape(1, -1)
+    if image_np is None or image_np.size == 0: return np.zeros((1, 64 * 64 * 3))
+    return cv2.resize(image_np, (64, 64)).flatten().reshape(1, -1)
 
-# --- LUỒNG XỬ LÝ TEACHER (KHÔNG GÂY KHỰNG FPS) ---
+# --- LUỒNG XỬ LÝ BACKGROUND TEACHER (CHỈ CHẠY KHI ĐƯỢC CLICK CHUỘT) ---
 learning_queue = queue.Queue()
-update_event = threading.Event()
-newly_learned_label = None
+result_queue = queue.Queue() 
 
 def teacher_worker(device):
-    global newly_learned_label
     print("--- Đang nạp Teacher Model (BLIP)... ---")
-    processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
-    teacher_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base").to(device)
-    print("--- Teacher đã sẵn sàng! ---")
+    try:
+        processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+        teacher_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base").to(device)
+        print("--- Teacher đã sẵn sàng! ---")
+    except Exception as e:
+        print(f"--- Lỗi nạp Teacher: {e} ---"); return
 
     while True:
         item = learning_queue.get()
         if item is None: break
         
-        crop_img, tid, existing_knowledge = item
-        current_feat = get_image_feature(crop_img)
+        crop_img = item['crop']
+        tid = item['id']
+        existing_knowledge = item['registry']
         
-        # 1. BƯỚC GÔM CỤM (CLUSTERING) - So sánh với bộ nhớ
+        current_feat = get_image_feature(crop_img)
         matched_label = None
-        for obj in existing_knowledge["learned_objects"]:
-            feat_stored = np.array(obj['feature']).reshape(1, -1)
-            sim = cosine_similarity(current_feat, feat_stored)[0][0]
-            if sim > 0.92: # Độ tương đồng cao -> Coi như đã biết
-                matched_label = obj['label']
-                break
+        
+        if "learned_objects" in existing_knowledge:
+            for obj in existing_knowledge["learned_objects"]:
+                if 'feature' in obj and obj['feature']:
+                    sim = cosine_similarity(current_feat, np.array(obj['feature']).reshape(1, -1))[0][0]
+                    if sim > 0.92:
+                        matched_label = obj['label']; break
         
         if matched_label:
-            print(f"--- [Clustering] Vật thể #{tid} tương đồng với '{matched_label}' ---")
-            newly_learned_label = matched_label
+            result_queue.put({'id': tid, 'name': matched_label})
         else:
-            # 2. HỎI THẦY GIÁO NẾU LÀ VẬT THỂ MỚI THẬT SỰ
-            print(f"--- [Teacher] Đang phân tích vật thể lạ #{tid}... ---")
-            raw_img = Image.fromarray(cv2.cvtColor(crop_img, cv2.COLOR_BGR2RGB))
-            inputs = processor(raw_img, return_tensors="pt").to(device)
-            out = teacher_model.generate(**inputs, max_new_tokens=20)
-            name = processor.decode(out[0], skip_special_tokens=True)
+            print(f"--- [Teacher] Đang phân tích mục tiêu được CHỈ ĐIỂM #{tid}... ---")
+            try:
+                raw_img = Image.fromarray(cv2.cvtColor(crop_img, cv2.COLOR_BGR2RGB))
+                prefix = "a photo of a "
+                inputs = processor(raw_img, text=prefix, return_tensors="pt").to(device)
+                out = teacher_model.generate(**inputs, max_new_tokens=10)
+                
+                raw_name = processor.decode(out[0], skip_special_tokens=True)
+                name = raw_name.replace("a photo of a", "").strip()
+                if not name: name = "target_part"
+                
+                img_path = os.path.join(CROPS_DIR, f"id_{tid}_{int(time.time())}.jpg")
+                cv2.imwrite(img_path, crop_img)
+                
+                with open(REGISTRY_PATH, 'r+', encoding='utf-8') as f:
+                    data = json.load(f)
+                    data["learned_objects"].append({"label": name, "image_path": img_path, "feature": current_feat.tolist()[0]})
+                    f.seek(0); json.dump(data, f, indent=4); f.truncate()
+                
+                print(f"--- [Learned] Đã học thành công: '{name}' ---")
+                result_queue.put({'id': tid, 'name': name})
+            except Exception: pass
             
-            # Lưu ảnh và cập nhật Registry
-            img_path = os.path.join(CROPS_DIR, f"id_{tid}_{int(time.time())}.jpg")
-            cv2.imwrite(img_path, crop_img)
-            
-            with open(REGISTRY_PATH, 'r+', encoding='utf-8') as f:
-                data = json.load(f)
-                data["learned_objects"].append({
-                    "label": name, "image_path": img_path,
-                    "feature": current_feat.tolist()[0],
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
-                })
-                f.seek(0); json.dump(data, f, indent=4); f.truncate()
-            
-            newly_learned_label = name
-            print(f"--- [Learned] '{name}' đã nạp vào trí nhớ dài hạn ---")
-            
-        update_event.set()
         learning_queue.task_done()
 
-# --- CHƯƠNG TRÌNH CHÍNH ---
+# Biến toàn cục hứng tọa độ Click Chuột
+mouse_click_pos = None
+def mouse_callback(event, x, y, flags, param):
+    global mouse_click_pos
+    if event == cv2.EVENT_LBUTTONDOWN:
+        mouse_click_pos = (x, y)
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='Super Fast Point & Shoot System')
+    parser.add_argument('config'); parser.add_argument('checkpoint'); parser.add_argument('video'); parser.add_argument('text')
+    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--score-thr', default=0.05, type=float) 
+    return parser.parse_args()
+
 def main():
+    global mouse_click_pos
     init_storage()
-    parser = argparse.ArgumentParser()
-    parser.add_argument('config'); parser.add_argument('checkpoint')
-    parser.add_argument('video'); parser.add_argument('text')
-    parser.add_argument('--device', default='cuda:0'); parser.add_argument('--score-thr', default=0.25, type=float)
-    args = parser.parse_args()
+    args = parse_args()
 
     model = init_detector(args.config, args.checkpoint, device=args.device)
     model.cfg.test_dataloader.dataset.pipeline[0].type = 'mmdet.LoadImageFromNDArray'
     test_pipeline = Compose(model.cfg.test_dataloader.dataset.pipeline)
 
-    # Nạp tri thức cũ lúc khởi động
     registry_data = load_registry()
-    learned_labels = list(set([obj['label'] for obj in registry_data['learned_objects']]))
+    learned_labels = list(set([obj['label'] for obj in registry_data.get('learned_objects', [])]))
     user_prompts = [t.strip() for t in args.text.split(',')]
     
-    def update_vocab():
-        v = user_prompts + learned_labels + COCO_CLASSES + ["object"]
-        model.reparameterize([[t] for t in v] + [[' ']])
-        return v
-
-    all_classes = update_vocab()
+    all_classes = user_prompts + learned_labels + COCO_CLASSES + ["unknown", "forced_learning"]
+    unknown_id = len(all_classes) - 2
+    forced_id = len(all_classes) - 1
     
-    # Khởi chạy luồng Teacher ngầm
     threading.Thread(target=teacher_worker, args=(args.device,), daemon=True).start()
 
     tracker = sv.ByteTrack(lost_track_buffer=90)
-    box_annotator = sv.BoxAnnotator(); label_annotator = sv.LabelAnnotator()
+    forced_injectors = {} 
     
-    unknown_memory = {}; being_learned = set()
     cap = cv2.VideoCapture(int(args.video) if args.video.isdigit() else args.video)
+    cv2.namedWindow('Autonomous Knowledge System')
+    cv2.setMouseCallback('Autonomous Knowledge System', mouse_callback)
 
-    print(f"--- Đã nạp {len(learned_labels)} vật thể. Đang chờ camera... ---")
+    print("--- Sẵn sàng! Hệ thống ĐÃ GIẢI PHÓNG GPU - Tốc độ cực mượt ---")
 
     while True:
         ret, frame = cap.read()
         if not ret: break
         start_time = time.time()
-        annotated_frame = frame.copy() # Fix NameError
+        annotated_frame = frame.copy()
+        h_img, w_img, _ = frame.shape
 
-        # Cập nhật từ vựng nếu Teacher vừa học xong
-        global newly_learned_label
-        if update_event.is_set():
-            if newly_learned_label not in learned_labels:
-                learned_labels.append(newly_learned_label)
-                all_classes = update_vocab()
-                registry_data = load_registry() # Tải lại bộ nhớ để Clustering chính xác
-            update_event.clear()
+        # Cập nhật từ vựng nếu Teacher học xong
+        vocab_updated = False
+        while not result_queue.empty():
+            res = result_queue.get_nowait()
+            new_name = res['name']
+            tid_res = res['id']
+            if tid_res in forced_injectors:
+                forced_injectors[tid_res]['name'] = new_name
+            if new_name not in learned_labels:
+                learned_labels.append(new_name)
+                vocab_updated = True
+            result_queue.task_done()
+            
+        if vocab_updated:
+            all_classes = user_prompts + learned_labels + COCO_CLASSES + ["unknown", "forced_learning"]
+            unknown_id = len(all_classes) - 2
+            forced_id = len(all_classes) - 1
+            registry_data = load_registry()
 
-        # INFERENCE & MANUAL CONVERSION (Fix AttributeError: from_mmdet)
-        data_info = dict(img_id=0, img=frame, texts=[[t] for t in all_classes] + [[' ']])
-        data_info = test_pipeline(data_info)
-        data_batch = dict(inputs=data_info['inputs'].unsqueeze(0), data_samples=[data_info['data_samples']])
-        with torch.no_grad(): output = model.test_step(data_batch)[0]
+        # === LUỒNG YOLO ĐỊNH VỊ CHUNG ===
+        current_texts = [[t] for t in all_classes] + [[' ']]
+        data_info = test_pipeline(dict(img_id=0, img=frame, texts=current_texts))
+        
+        with torch.no_grad(): 
+            output = model.test_step(dict(inputs=data_info['inputs'].unsqueeze(0), data_samples=[data_info['data_samples']]))[0]
 
         pred_instances = output.pred_instances
-        mask_thr = pred_instances.scores.cpu().numpy() > args.score_thr
-        detections = sv.Detections(
-            xyxy=pred_instances.bboxes.cpu().numpy()[mask_thr],
-            confidence=pred_instances.scores.cpu().numpy()[mask_thr],
-            class_id=pred_instances.labels.cpu().numpy()[mask_thr].astype(int)
-        )
+        scores = pred_instances.scores.cpu().numpy()
+        mask_thr = scores > args.score_thr
+        
+        bboxes = pred_instances.bboxes.cpu().numpy()[mask_thr]
+        confidences = scores[mask_thr]
+        class_ids = pred_instances.labels.cpu().numpy()[mask_thr].astype(int)
+
+        # Đóng mác đồ lạ (unknown)
+        for i in range(len(class_ids)):
+            cid = class_ids[i]
+            conf = confidences[i]
+            raw_name = all_classes[cid] if cid < len(all_classes) else "unknown"
+            if conf < 0.25 and raw_name not in user_prompts and raw_name not in learned_labels:
+                class_ids[i] = unknown_id
+
+        # === KIỂM TRA CLICK CHUỘT (CHỈ HỌC KHI CÓ LỆNH) ===
+        if mouse_click_pos is not None:
+            mx, my = mouse_click_pos
+            best_idx = -1
+            min_area = float('inf')
+            
+            # Tìm Box nhỏ nhất mà user click trúng
+            for i, box in enumerate(bboxes):
+                x1, y1, x2, y2 = box
+                if x1 <= mx <= x2 and y1 <= my <= y2:
+                    area = (x2-x1)*(y2-y1)
+                    if area < min_area:
+                        min_area = area
+                        best_idx = i
+            
+            if best_idx != -1:
+                x1, y1, x2, y2 = map(int, bboxes[best_idx])
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(w_img, x2), min(h_img, y2)
+                crop = frame[y1:y2, x1:x2]
+                
+                if crop.size > 0:
+                    tid = int(time.time())
+                    # CHỈ KHI NÀY MỚI GỬI ẢNH CHO BLIP HỌC!
+                    learning_queue.put({'crop': crop, 'id': tid, 'registry': registry_data})
+                    try:
+                        csrt = cv2.TrackerCSRT_create()
+                        csrt.init(frame, (x1, y1, x2-x1, y2-y1))
+                        forced_injectors[tid] = {'tracker': csrt, 'name': 'forced_learning'}
+                        cv2.rectangle(annotated_frame, (0,0), (w_img, h_img), (255, 0, 255), 10)
+                    except Exception as e: print(e)
+            mouse_click_pos = None
+
+        # === TIÊM BOX MỤC TIÊU CƯỠNG CHẾ VÀO LUỒNG ===
+        injectors_to_delete = []
+        for fid, f_data in forced_injectors.items():
+            ok, box = f_data['tracker'].update(frame)
+            if ok:
+                x, y, w, h = [int(v) for v in box]
+                inj_bbox = [x, y, x + w, y + h]
+                name = f_data['name']
+                cid = all_classes.index(name) if name in all_classes else forced_id
+                
+                if len(bboxes) == 0:
+                    bboxes = np.array([inj_bbox]); confidences = np.array([1.0]); class_ids = np.array([cid])
+                else:
+                    bboxes = np.vstack((bboxes, [inj_bbox]))
+                    confidences = np.append(confidences, 1.0) 
+                    class_ids = np.append(class_ids, cid)
+            else:
+                injectors_to_delete.append(fid)
+                
+        for fid in injectors_to_delete: del forced_injectors[fid]
+
+        # === BYTETRACK 
+        detections = sv.Detections(xyxy=bboxes, confidence=confidences, class_id=class_ids)
 
         if len(detections) > 0:
             detections = tracker.update_with_detections(detections)
-        else:
-            detections.tracker_id = np.array([], dtype=int)
-
-        display_labels = []; final_mask = []
-        for i in range(len(detections)):
-            cid = detections.class_id[i]; tid = detections.tracker_id[i]
-            conf = detections.confidence[i]; name = all_classes[cid]
-            show = False; label = ""
-
-            if name in user_prompts or name in learned_labels:
-                label = f"#{tid} {name} {conf:.2f}"; show = True
-            elif name in COCO_CLASSES:
-                show = False # Nhận diện ngầm, không lãng phí tài nguyên vẽ
-            elif name == "object":
-                if tid not in being_learned:
-                    unknown_memory[tid] = unknown_memory.get(tid, 0) + 1
-                    if unknown_memory[tid] == 30: # Ổn định sau 30 frame
-                        x1, y1, x2, y2 = detections.xyxy[i].astype(int)
-                        crop = frame[max(0,y1):y2, max(0,x1):x2]
-                        if crop.size > 0:
-                            learning_queue.put((crop, tid, registry_data))
-                            being_learned.add(tid)
-                label = f"Analyzing #{tid}..."; show = True
             
-            final_mask.append(show); display_labels.append(label)
+        if len(detections) > 0:
+            areas = detections.area
+            sort_idx = np.argsort(areas)[::-1] 
+            detections = detections[sort_idx]
+            
+        if len(detections) == 0 or not hasattr(detections, 'tracker_id') or detections.tracker_id is None:
+            tracker_ids = np.array([], dtype=int)
+        else:
+            tracker_ids = detections.tracker_id
 
-        # VẼ KẾT QUẢ
-        final_mask = np.array(final_mask)
-        if len(detections) > 0 and any(final_mask):
-            annotated_frame = box_annotator.annotate(scene=annotated_frame, detections=detections[final_mask])
-            annotated_frame = label_annotator.annotate(scene=annotated_frame, detections=detections[final_mask], labels=[l for l, m in zip(display_labels, final_mask) if m])
+        # === VẼ MÀN HÌNH ===
+        display_labels = []
+        final_mask = []
+        
+        for i in range(len(detections)):
+            cid = detections.class_id[i]
+            conf = detections.confidence[i]
+            name = all_classes[cid] if cid < len(all_classes) else "unknown"
+            tid = tracker_ids[i] if i < len(tracker_ids) else -1
+            
+            show = False
+            label = ""
+
+            # Nhánh 1: Mục tiêu được chỉ điểm bằng chuột
+            if name == "forced_learning":
+                label = f"#{tid} LEARNING TARGET..."
+                color = (255, 0, 255) 
+                show = True
+            # Nhánh 2: Đồ vật User tìm hoặc đã học xong
+            elif name in user_prompts or name in learned_labels:
+                label = f"#{tid} {name} {conf:.2f}"
+                color = (0, 255, 0)
+                show = True
+            # Nhánh 3: Đồ lạ rác (Chỉ hiển thị mờ, KHÔNG TỰ HỌC NỮA)
+            elif name == "unknown":
+                label = f"(unknown)"
+                color = (0, 0, 255)
+                show = True
+            else:
+                show = False
+            
+            final_mask.append(show)
+            display_labels.append(label)
+            
+            if show:
+                x1, y1, x2, y2 = detections.xyxy[i].astype(int)
+                # Chỉ vẽ khung mỏng cho rác để màn hình gọn gàng
+                thickness = 1 if name == "unknown" else 2
+                cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, thickness)
+                if name != "unknown": # Bỏ luôn text của rác cho đỡ rối mắt
+                    cv2.putText(annotated_frame, label, (x1, max(0, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
         fps = 1 / (time.time() - start_time)
-        cv2.putText(annotated_frame, f"FPS: {fps:.1f}", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        cv2.imshow('Autonomous Knowledge System [Level 3]', annotated_frame)
+        cv2.putText(annotated_frame, f"FPS: {fps:.1f} | FAST POINT & SHOOT", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        cv2.imshow('Autonomous Knowledge System', annotated_frame)
         if cv2.waitKey(1) & 0xFF == ord('q'): break
 
-    cap.release(); cv2.destroyAllWindows()
+    cap.release()
+    cv2.destroyAllWindows()
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    main()
